@@ -63,6 +63,7 @@ from acestep.inference import (
     create_sample,
     format_sample,
 )
+from acestep.analyzer import run_analysis as _run_full_analysis, AnalysisJob
 from acestep.ui.gradio.events.results_handlers import _build_generation_info
 from acestep.gpu_config import (
     get_gpu_config,
@@ -3418,6 +3419,143 @@ def create_app() -> FastAPI:
         media_type = media_types.get(ext, "audio/mpeg")
 
         return FileResponse(resolved_path, media_type=media_type)
+
+    # ------------------------------------------------------------------
+    # Audio Dissection Pipeline  (async job-based)
+    # ------------------------------------------------------------------
+    _analysis_jobs: Dict[str, Any] = {}
+    _analysis_lock = Lock()
+
+    @app.post("/v1/analyze_audio")
+    async def analyze_audio_endpoint(request: Request, authorization: Optional[str] = Header(None)):
+        """
+        Full audio dissection: source separation (demucs), chord
+        progression, lyrics sync (Whisper), vocal emotion (pyworld).
+
+        Accepts JSON or multipart with:
+          - ``audio_path``  (server-local file) **or**
+          - file upload as ``audio_file``
+          - ``whisper_model`` : "tiny"|"base"|"small"|"medium"|"large" (default "base")
+          - ``whisper_device``: "cpu"|"cuda" (default "cpu", cpu recommended with API server)
+          - ``use_demucs``   : true|false (default true)
+          - ``device``       : "auto"|"cuda"|"cpu" (default "auto")
+          - ``sync``         : true  -> block and return result
+                               false -> return job_id immediately (default false)
+        """
+        content_type = (request.headers.get("content-type") or "").lower()
+        temp_upload: Optional[str] = None
+
+        if content_type.startswith("multipart/form-data"):
+            form = await request.form()
+            body = {k: v for k, v in form.items() if not hasattr(v, "read")}
+            verify_token_from_request(body, authorization)
+            upload = form.get("audio_file")
+            if isinstance(upload, StarletteUploadFile):
+                temp_upload = await _save_upload_to_temp(upload, prefix="analyze")
+        elif "json" in content_type:
+            body = await request.json()
+            verify_token_from_request(body, authorization)
+        else:
+            body = {}
+            verify_token_from_request(body, authorization)
+
+        audio_path = temp_upload or body.get("audio_path", "")
+        if not audio_path:
+            raise HTTPException(status_code=400, detail="audio_path or audio_file is required")
+        if not os.path.exists(audio_path):
+            raise HTTPException(status_code=404, detail=f"File not found: {audio_path}")
+
+        whisper_model = str(body.get("whisper_model", "base"))
+        whisper_device = str(body.get("whisper_device", "cpu"))
+        use_demucs = _to_bool(body.get("use_demucs"), True)
+        device = str(body.get("device", "auto"))
+        sync_mode = _to_bool(body.get("sync"), False)
+
+        executor: ThreadPoolExecutor = app.state.executor
+
+        def _blocking():
+            return _run_full_analysis(
+                audio_path,
+                device=device,
+                whisper_model=whisper_model,
+                whisper_device=whisper_device,
+                use_demucs=use_demucs,
+            )
+
+        if sync_mode:
+            loop = asyncio.get_running_loop()
+            job: AnalysisJob = await loop.run_in_executor(executor, _blocking)
+            try:
+                if job.error:
+                    return _wrap_response(None, code=500, error=job.error)
+                return _wrap_response(job.result)
+            finally:
+                job.cleanup()
+                if temp_upload:
+                    try:
+                        os.remove(temp_upload)
+                    except OSError:
+                        pass
+        else:
+            from uuid import uuid4 as _uuid4
+            analysis_id = str(_uuid4())
+
+            with _analysis_lock:
+                _analysis_jobs[analysis_id] = {
+                    "status": "running",
+                    "result": None,
+                    "error": None,
+                    "job": None,
+                    "temp_upload": temp_upload,
+                }
+
+            async def _bg():
+                loop2 = asyncio.get_running_loop()
+                job2: AnalysisJob = await loop2.run_in_executor(executor, _blocking)
+                with _analysis_lock:
+                    entry = _analysis_jobs.get(analysis_id, {})
+                    entry["job"] = job2
+                    if job2.error:
+                        entry["status"] = "failed"
+                        entry["error"] = job2.error
+                    else:
+                        entry["status"] = "done"
+                        entry["result"] = job2.result
+
+            asyncio.create_task(_bg())
+            return _wrap_response({"job_id": analysis_id, "status": "running"})
+
+    @app.get("/v1/analyze_audio/{job_id}")
+    async def get_analysis_result(job_id: str, _: None = Depends(verify_api_key)):
+        """Poll for analysis result by job_id."""
+        with _analysis_lock:
+            entry = _analysis_jobs.get(job_id)
+        if entry is None:
+            raise HTTPException(status_code=404, detail="Job not found")
+
+        if entry["status"] == "running":
+            return _wrap_response({"job_id": job_id, "status": "running"})
+        elif entry["status"] == "failed":
+            _cleanup_analysis(job_id)
+            return _wrap_response(None, code=500, error=entry["error"])
+        else:
+            result = entry["result"]
+            _cleanup_analysis(job_id)
+            return _wrap_response(result)
+
+    def _cleanup_analysis(job_id: str):
+        with _analysis_lock:
+            entry = _analysis_jobs.pop(job_id, None)
+        if entry:
+            job_obj = entry.get("job")
+            if job_obj and hasattr(job_obj, "cleanup"):
+                job_obj.cleanup()
+            tmp = entry.get("temp_upload")
+            if tmp:
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
 
     return app
 

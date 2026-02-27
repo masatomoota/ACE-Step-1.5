@@ -55,5 +55,13 @@ flash-attn @ https://github.com/sdbds/flash-attention-for-windows/releases/downl
 flash-attn; sys_platform == 'linux' and platform_machine == 'x86_64'
 xxhash
 
+# Audio Analysis Pipeline dependencies
+librosa>=0.11.0
+demucs>=4.0.0
+openunmix
+openai-whisper>=20240930
+pyworld>=0.3.4
+cffi>=2.0.0
+
 # Local package - install with: pip install -e acestep/third_parts/nano-vllm
 # nano-vllm
