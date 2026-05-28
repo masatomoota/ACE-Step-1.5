@@ -9,6 +9,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.datastructures import UploadFile as StarletteUploadFile
 
+from acestep.api.http.analyze_audio_route import register_analyze_audio_route
 from acestep.api.http.audio_route import register_audio_route
 from acestep.api.http.lora_routes import register_lora_routes
 from acestep.api.http.model_service_routes import register_model_service_routes
@@ -69,6 +70,10 @@ def configure_api_routes(
 
     openrouter_router = create_openrouter_router(lambda: app.state)
     app.include_router(openrouter_router)
+    if not hasattr(app.state, "clap_bundle"):
+        app.state.clap_bundle = None
+    if not hasattr(app.state, "clap_model_id"):
+        app.state.clap_model_id = "laion/larger_clap_music"
 
     register_model_service_routes(
         app=app,
@@ -130,6 +135,11 @@ def configure_api_routes(
     )
 
     register_audio_route(app=app, verify_api_key=verify_api_key)
+    register_analyze_audio_route(
+        app=app,
+        verify_api_key=verify_api_key,
+        wrap_response=wrap_response,
+    )
 
     register_release_task_route(
         app=app,
