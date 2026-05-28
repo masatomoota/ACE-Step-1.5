@@ -111,6 +111,17 @@ def normalize_audio(audio_data: Union[torch.Tensor, np.ndarray], target_db: floa
 
 
 
+
+def _soundfile_save(filepath, audio_tensor, sample_rate, channels_first=True):
+    """Save audio using soundfile directly (bypass torchaudio.save for ROCm compat)."""
+    import soundfile as sf
+    t = audio_tensor
+    if channels_first and t.dim() == 2:
+        t = t.T
+    elif t.dim() == 1:
+        t = t.unsqueeze(-1)
+    sf.write(str(filepath), t.cpu().numpy(), sample_rate, subtype="PCM_16", format="WAV")
+
 class AudioSaver:
     """Audio saving and transcoding utility class"""
 
@@ -159,12 +170,11 @@ class AudioSaver:
             temp_wav_path = Path(temp_wav.name)
 
         try:
-            torchaudio.save(
+            _soundfile_save(
                 str(temp_wav_path),
                 tensor_to_save,
                 int(target_sample_rate),
                 channels_first=True,
-                backend='soundfile',
             )
             cmd = [
                 'ffmpeg', '-y', '-hide_banner', '-loglevel', 'error',
@@ -295,16 +305,15 @@ class AudioSaver:
                         format = "wav"
                         # Fallthrough to standard wav saving
 
-                torchaudio.save(
+                _soundfile_save(
                     str(output_path),
                     audio_tensor,
                     sample_rate,
                     channels_first=True,
-                    backend='soundfile',
                 )
             else:
                 # Other formats use default backend
-                torchaudio.save(
+                _soundfile_save(
                     str(output_path),
                     audio_tensor,
                     sample_rate,

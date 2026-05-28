@@ -1,0 +1,51 @@
+Description:
+  Make `vector_quantize_pytorch.lookup_free_quantization` tolerate ROCm/PyTorch
+  builds where `torch.distributed` is unavailable. Replaces the unconditional
+  `import torch.distributed` with a guarded import + a `DIST_AVAILABLE` flag.
+
+Origin:
+  VM125 (m-home-6600xt, ROCm gfx1032). Captured 2026-05-28.
+
+Target file (after applying inside a venv):
+  <venv>/lib/python<X.Y>/site-packages/vector_quantize_pytorch/lookup_free_quantization.py
+
+Library version captured:
+  vector-quantize-pytorch == 1.29.1
+
+How to apply (idempotent):
+  1. cd <venv>/lib/python<X.Y>/site-packages/vector_quantize_pytorch
+  2. cp lookup_free_quantization.py lookup_free_quantization.py.bak  # optional safety net
+  3. patch -p1 < /path/to/this/patches/vector_quantize_pytorch-1.29.1-distributed-fallback.patch
+
+--- a/lookup_free_quantization.py
++++ b/lookup_free_quantization.py
+@@ -11,8 +11,18 @@
+ from collections import namedtuple
+ from contextlib import nullcontext
+ 
+-import torch.distributed as dist
+-from torch.distributed import nn as dist_nn
++try:
++    import torch.distributed as dist
++    from torch.distributed import nn as dist_nn
++    DIST_AVAILABLE = True
++except (ImportError, AttributeError):
++    import types
++    dist = types.SimpleNamespace(
++        is_initialized=lambda: False,
++        get_world_size=lambda: 1,
++    )
++    dist_nn = None
++    DIST_AVAILABLE = False
+ 
+ import torch
+ from torch import nn, einsum
+@@ -32,6 +42,8 @@
+ 
+ @cache
+ def is_distributed():
++    if not DIST_AVAILABLE:
++        return False
+     return dist.is_initialized() and dist.get_world_size() > 1
+ 
+ def maybe_distributed_mean(t):
